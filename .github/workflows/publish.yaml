@@ -1,0 +1,153 @@
+name: publish
+
+# Pushing a tag publishes that version of prime-email to CodeArtifact (fusionauth-svc/fusionauth).
+# The tag must equal the contents of VERSION.
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  id-token: write
+  contents: read
+
+# One publish per tag at a time; never cancel a publish that has started
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to CodeArtifact
+    runs-on: inversoft-standard
+    defaults:
+      run:
+        shell: /usr/bin/bash -l -e -o pipefail {0}
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The build publishes the version in the VERSION file, so a tag that doesn't match it would publish the wrong version
+      - name: check tag matches VERSION
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::Tag [${GITHUB_REF_NAME}] does not match VERSION [${VERSION}]"
+            exit 1
+          fi
+
+      - name: aws-auth
+        uses: fusionauth-eng/actions/aws-auth@v1
+        with:
+          aws-region: us-west-2
+          environment: svc
+
+      - name: setup CodeArtifact token
+        run: |
+          CODEARTIFACT_AUTH_TOKEN="$(aws codeartifact get-authorization-token --domain fusionauth-svc --domain-owner 752443094709 --region us-west-2 --query authorizationToken --output text)"
+          echo "::add-mask::${CODEARTIFACT_AUTH_TOKEN}"
+          echo "CODEARTIFACT_AUTH_TOKEN=${CODEARTIFACT_AUTH_TOKEN}" >> $GITHUB_ENV
+
+      - name: get signing secret
+        uses: fusionauth-eng/actions/aws-secrets-to-env-vars@v1
+        with:
+          aws-region: us-west-2
+          secret-name: platform/maven
+
+      - name: import gpg key
+        run: |
+          echo "${PRIV_KEY_B64}" | base64 -d > /tmp/key.asc
+          echo "${PRIV_KEY_PASSWORD}" | gpg --batch --yes --passphrase-fd 0 --import /tmp/key.asc
+          rm /tmp/key.asc
+
+      # Gradle signs with the local gpg; with a passphrase set it runs gpg in loopback pinentry mode, so no gpg.conf is needed
+      - name: configure gradle signing
+        run: |
+          GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "${GRADLE_HOME_DIR}"
+          umask 077
+          cat << EOF >> "${GRADLE_HOME_DIR}/gradle.properties"
+          signing.gnupg.keyName=FusionAuth Platform Team
+          signing.gnupg.passphrase=${PRIV_KEY_PASSWORD}
+          EOF
+
+      - name: cleanup big image stuff
+        run: |
+          echo "Removing fusionauth-developer stuff to ensure it does not interfere with a Mise run"
+          remove_paths=(
+          "/home/runner/.pyenv"
+          "/home/runner/.rbenv"
+          "/home/runner/dev/bin/dotnet"
+          "/home/runner/dev/bin/go"
+          "/home/runner/dev/bin/gofmt"
+          "/home/runner/dev/bin/node"
+          "/home/runner/dev/bin/npm"
+          "/home/runner/dev/bin/npx"
+          )
+          
+          for entry in "${remove_paths[@]}"; do
+            echo "Removing $entry"
+            rm -rf "$entry"
+          done
+          
+          echo "Removing all Java symlinks in /home/runner/dev/bin"
+          cd /home/runner/dev/bin
+          ls -l | grep /home/runner/dev/java | awk '{print $9}' | xargs rm -v
+          echo "Removing mvn and mvnDebug from /home/runner/dev/bi"
+          rm -v mvn mvnDebug
+          
+          # Cleanup stale shell references to JAVA_HOME/rbenv/pyenv init
+          if [[ -f ~/.bash_profile ]]; then
+            cp ~/.bash_profile ~/bash_tmp
+            sed -i '/JAVA_HOME/Id' ~/.bash_profile
+            sed -i '/rbenv\|pyenv/Id' ~/.bash_profile
+            echo "Removed java, rebenv, and pyenv settings from ~/.bash_profile. file diff for reference"
+            diff ~/bash_tmp ~/.bash_profile || true
+            rm ~/bash_tmp
+          fi
+
+      - name: setup mise
+        uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+
+      # JavaMailEmailTransportServiceTest sends to an SMTP server on localhost:25 and only asserts the send succeeded,
+      # so a throwaway sink that accepts every message is enough. Port 25 is privileged, hence sudo.
+      - name: start SMTP sink on localhost:25
+        run: |
+          cat << 'EOF' > /tmp/smtp_sink.py
+          import asyncio
+          async def h(r,w):
+              w.write(b"220 fake ESMTP\r\n"); await w.drain()
+              data=False
+              while True:
+                  l=await r.readline()
+                  if not l: break
+                  if data:
+                      if l==b".\r\n": data=False; w.write(b"250 OK\r\n"); await w.drain()
+                      continue
+                  c=l[:4].upper()
+                  if c in (b"EHLO",b"HELO"): w.write(b"250 fake\r\n")
+                  elif c==b"DATA": data=True; w.write(b"354 go\r\n")
+                  elif c==b"QUIT": w.write(b"221 bye\r\n"); await w.drain(); break
+                  else: w.write(b"250 OK\r\n")
+                  await w.drain()
+              w.close()
+          async def main():
+              s=await asyncio.start_server(h,"127.0.0.1",25)
+              async with s:
+                  await s.serve_forever()
+          asyncio.run(main())
+          EOF
+          sudo nohup python3 /tmp/smtp_sink.py > /tmp/smtp_sink.log 2>&1 &
+          for i in $(seq 1 20); do
+            (echo > /dev/tcp/127.0.0.1/25) 2>/dev/null && exit 0
+            sleep 0.5
+          done
+          echo "::error::SMTP sink did not start"
+          cat /tmp/smtp_sink.log
+          exit 1
+
+      - name: build, test and publish
+        run: |
+          gradle --version
+          gradle build publish

@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "org.primeframework"
-version = "0.22.0"
+version = file("VERSION").text.trim()
 
 java {
   toolchain {
@@ -28,15 +28,34 @@ dependencies {
   runtimeOnly libs.angus.core
   runtimeOnly libs.angus.smtp
 
-  testImplementation libs.testng
+  testImplementation libs.testng.core
+
+  testRuntimeOnly libs.testng.markdown.formatter
 }
 
-tasks.named("test") {
-  useTestNG()
+// In CI only, print TestNG progress (a percentage every 5%) from testng-markdown-formatter's reporter
+def ciProgress = System.getenv("CI") == "true"
 
-  // Like Savant's TestNG plugin, only run classes named *Test.
-  filter {
-    includeTestsMatching "*Test"
+tasks.named("test") {
+  useTestNG {
+    // Writes test_report.md to build/reports/tests/test for the GitHub Actions job summary
+    listeners << "io.fusionauth.util.testng.reporters.JavaTestNGMarkdownReporter"
+    if (ciProgress) {
+      listeners << "io.fusionauth.util.testng.reporters.JavaTestNGProgressReporter"
+    }
+  }
+  if (ciProgress) {
+    // Gradle captures test output; let only the progress lines through
+    def progressLogger = logger
+    addTestOutputListener({ descriptor, event ->
+      if (event.message ==~ /(?s)\d+% - .*/) {
+        progressLogger.lifecycle(event.message.trim())
+      }
+    } as TestOutputListener)
+  }
+  // The markdown reporter appends to an existing report, so start each run with a clean one
+  doFirst {
+    delete layout.buildDirectory.file("reports/tests/test/test_report.md")
   }
 }
 
@@ -60,11 +79,8 @@ publishing {
   }
   repositories {
     maven {
-      url = gradle.codeArtifactUrl
-      credentials {
-        username = "aws"
-        password = gradle.codeArtifactToken.get()
-      }
+      url = gradle.codeArtifactPublishUrl
+      gradle.codeArtifactCredentials(it)
     }
   }
 }
