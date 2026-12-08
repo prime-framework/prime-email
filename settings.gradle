@@ -1,0 +1,18 @@
+apply from: "gradle/codeArtifactTokenFetcher.groovy"
+
+dependencyResolutionManagement {
+  repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
+  repositories {
+    maven {
+      url = gradle.codeArtifactMavenCentralUrl
+      gradle.codeArtifactCredentials(it)
+    }
+    // Internal libraries (com.inversoft, io.fusionauth, org.primeframework) are published to this repository
+    maven {
+      url = gradle.codeArtifactPublishUrl
+      gradle.codeArtifactCredentials(it)
+    }
+  }
+}
+
+rootProject.name = "prime-email"
